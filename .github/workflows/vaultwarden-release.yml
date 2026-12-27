@@ -154,7 +154,16 @@ jobs:
         run: |
           sdk=$(sed -nE 's/^[[:space:]]*compileSdk = ([0-9]+)$/\1/p' crates/bitwarden-uniffi/kotlin/sdk/build.gradle)
           [[ "$sdk" =~ ^[0-9]+$ ]]
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-$sdk"
+          platform="android-$sdk"
+          if (( sdk >= 37 )); then
+            platform="$platform.0"
+          fi
+          if [ -f "$ANDROID_HOME/platforms/$platform/android.jar" ]; then
+            echo "Android SDK platform $platform is already installed"
+          else
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;$platform"
+          fi
+          test -f "$ANDROID_HOME/platforms/$platform/android.jar"
 
       - name: Publish SDK to local Maven
         working-directory: crates/bitwarden-uniffi/kotlin

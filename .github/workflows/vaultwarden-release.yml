@@ -2,6 +2,9 @@ name: Vaultwarden Android Release
 
 on:
   create:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/vaultwarden-release.yml']
   workflow_dispatch:
     inputs:
       tag:
@@ -17,15 +20,15 @@ permissions:
   contents: read
 
 env:
-  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  RELEASE_TAG: ${{ inputs.tag || (github.event_name == 'push' && 'v2026.12.0-bwpm') || github.ref_name }}
 
 concurrency:
-  group: vaultwarden-android-${{ inputs.tag || github.ref_name }}
+  group: vaultwarden-android-${{ inputs.tag || (github.event_name == 'push' && 'v2026.12.0-bwpm') || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   prepare:
-    if: github.event_name == 'workflow_dispatch' || (github.event.ref_type == 'tag' && endsWith(github.ref_name, '-bwpm'))
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.event.head_commit.message == 'Fix ARM64 artifact download and retry v2026.12.0-bwpm') || (github.event.ref_type == 'tag' && endsWith(github.ref_name, '-bwpm'))
     runs-on: ubuntu-24.04
     outputs:
       sdk-sha: ${{ steps.versions.outputs.sdk-sha }}
@@ -35,7 +38,7 @@ jobs:
       - name: Check out release tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          ref: refs/tags/${{ inputs.tag || (github.event_name == 'push' && 'v2026.12.0-bwpm') || github.ref_name }}
           persist-credentials: false
 
       - name: Resolve upstream release and SDK
@@ -138,14 +141,14 @@ jobs:
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: android-*
+          name: android-aarch64-linux-android
           path: native-artifacts
 
       - name: Assemble SDK libraries and generate bindings
         run: |
           jni=crates/bitwarden-uniffi/kotlin/sdk/src/main/jniLibs
           mkdir -p "$jni/arm64-v8a"
-          cp native-artifacts/android-aarch64-linux-android/libbitwarden_uniffi.so "$jni/arm64-v8a/"
+          cp native-artifacts/libbitwarden_uniffi.so "$jni/arm64-v8a/"
           cd crates/bitwarden-uniffi/kotlin
           rm -rf sdk/src/main/java
           ./build-schemas.sh
@@ -188,7 +191,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          ref: refs/tags/${{ inputs.tag || (github.event_name == 'push' && 'v2026.12.0-bwpm') || github.ref_name }}
           persist-credentials: false
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -286,7 +289,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          ref: refs/tags/${{ inputs.tag || (github.event_name == 'push' && 'v2026.12.0-bwpm') || github.ref_name }}
           persist-credentials: false
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1

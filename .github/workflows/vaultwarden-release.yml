@@ -1,0 +1,300 @@
+name: Vaultwarden Android Release
+
+on:
+  create:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing Password Manager release tag (e.g. v2026.12.0-bwpm)'
+        required: true
+        type: string
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+concurrency:
+  group: vaultwarden-android-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.event_name == 'workflow_dispatch' || (github.event.ref_type == 'tag' && endsWith(github.ref_name, '-bwpm'))
+    runs-on: ubuntu-24.04
+    outputs:
+      sdk-sha: ${{ steps.versions.outputs.sdk-sha }}
+      version-name: ${{ steps.versions.outputs.version-name }}
+      version-code: ${{ steps.versions.outputs.version-code }}
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+
+      - name: Resolve upstream release and SDK
+        id: versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-bwpm$ ]]
+          version=$(echo "$RELEASE_TAG" | sed 's/^v//;s/-bwpm$//')
+          title=$(gh api "repos/bitwarden/android/releases/tags/$RELEASE_TAG" --jq .name)
+          [[ "$title" == "Password Manager $version ("* ]]
+          code=$(printf '%s\n' "$title" | sed -nE 's/^Password Manager [0-9.]+ \(([0-9]+)\).*$/\1/p')
+          [[ "$code" =~ ^[0-9]+$ ]]
+          sdk=$(sed -nE 's/^bitwardenSdk = "[^"]*-([0-9a-f]+)"$/\1/p' gradle/libs.versions.toml)
+          [[ "$sdk" =~ ^[0-9a-f]{7,40}$ ]]
+          sdk_sha=$(gh api "repos/bitwarden/sdk-internal/commits/$sdk" --jq .sha)
+          [[ "$sdk_sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "version-name=$version" >> "$GITHUB_OUTPUT"
+          echo "version-code=$code" >> "$GITHUB_OUTPUT"
+          echo "sdk-sha=$sdk_sha" >> "$GITHUB_OUTPUT"
+
+  sdk-native:
+    name: Build SDK (${{ matrix.target }})
+    needs: prepare
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android, i686-linux-android]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bitwarden/sdk-internal
+          ref: ${{ needs.prepare.outputs.sdk-sha }}
+          persist-credentials: false
+
+      - name: Allow HTTP in the native SDK
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('crates/bitwarden-api-base/src/client.rs')
+          text = p.read_text()
+          old = 'client_builder = client_builder.https_only(true);'
+          if text.count(old) != 1:
+              raise SystemExit('Expected HTTPS restriction not found exactly once; review SDK changes')
+          p.write_text(text.replace(old, 'client_builder = client_builder.https_only(false);'))
+          PY
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Cache Cargo registry
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          key: ${{ matrix.target }}-http
+          cache-targets: false
+
+      - name: Cache cross build tool
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .bin
+          key: cross-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'rust-toolchain.toml') }}
+
+      - name: Install cargo-run-bin
+        run: cargo install cargo-run-bin --locked --version 1.7.4
+
+      - name: Build native SDK
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo bin cross build -p bitwarden-uniffi --release --locked --target="$TARGET"
+
+      - name: Upload native library
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: android-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/libbitwarden_uniffi.so
+          if-no-files-found: error
+
+  sdk-package:
+    name: Package local Android SDK
+    needs: [prepare, sdk-native]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bitwarden/sdk-internal
+          ref: ${{ needs.prepare.outputs.sdk-sha }}
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Cache Cargo registry
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          key: android-bindings
+
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: gradle/actions/setup-gradle@3f131e8634966bd73d06cc69884922b02e6faf92 # v6.2.0
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: android-*
+          path: native-artifacts
+
+      - name: Assemble SDK libraries and generate bindings
+        run: |
+          jni=crates/bitwarden-uniffi/kotlin/sdk/src/main/jniLibs
+          mkdir -p "$jni"/{arm64-v8a,armeabi-v7a,x86_64,x86}
+          cp native-artifacts/android-aarch64-linux-android/libbitwarden_uniffi.so "$jni/arm64-v8a/"
+          cp native-artifacts/android-armv7-linux-androideabi/libbitwarden_uniffi.so "$jni/armeabi-v7a/"
+          cp native-artifacts/android-x86_64-linux-android/libbitwarden_uniffi.so "$jni/x86_64/"
+          cp native-artifacts/android-i686-linux-android/libbitwarden_uniffi.so "$jni/x86/"
+          cd crates/bitwarden-uniffi/kotlin
+          rm -rf sdk/src/main/java
+          ./build-schemas.sh
+
+      - name: Install SDK compile platform
+        run: |
+          sdk=$(sed -nE 's/^[[:space:]]*compileSdk = ([0-9]+)$/\1/p' crates/bitwarden-uniffi/kotlin/sdk/build.gradle)
+          [[ "$sdk" =~ ^[0-9]+$ ]]
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-$sdk"
+
+      - name: Publish SDK to local Maven
+        working-directory: crates/bitwarden-uniffi/kotlin
+        run: |
+          git switch --detach HEAD
+          ./gradlew sdk:publishToMavenLocal -Pversion=LOCAL
+          test -f "$HOME/.m2/repository/com/bitwarden/sdk-android.dev/LOCAL/sdk-android.dev-LOCAL.aar"
+
+      - name: Upload local SDK package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: patched-android-sdk
+          path: ~/.m2/repository/com/bitwarden/sdk-android.dev/
+          if-no-files-found: error
+
+  build-and-release:
+    name: Build and publish F-Droid APK
+    needs: [prepare, sdk-package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: patched-android-sdk
+          path: ~/.m2/repository/com/bitwarden/sdk-android.dev/
+
+      - name: Enable local SDK
+        run: printf 'localSdk=true\n' > user.properties
+
+      - name: Setup Android Build
+        uses: ./.github/actions/setup-android-build
+
+      - name: Set upstream release version
+        env:
+          VERSION_CODE: ${{ needs.prepare.outputs.version-code }}
+          VERSION_NAME: ${{ needs.prepare.outputs.version-name }}
+        run: ./.github/scripts/set-build-version.sh "$VERSION_CODE" "$VERSION_NAME"
+
+      - name: Build F-Droid APK
+        run: ./gradlew :app:assembleFdroidRelease --build-cache
+
+      - name: Verify native libraries are stripped
+        run: ./.github/scripts/verify-native-libs-stripped.sh app/build/outputs
+
+      - name: Sign and verify APK
+        env:
+          APK_KEYSTORE_BASE64: ${{ secrets.APK_KEYSTORE_BASE64 }}
+          APK_KEYSTORE_PASSWORD: ${{ secrets.APK_KEYSTORE_PASSWORD }}
+          APK_KEY_PASSWORD: ${{ secrets.APK_KEY_PASSWORD || secrets.APK_KEYSTORE_PASSWORD }}
+        run: |
+          umask 077
+          test -n "$APK_KEYSTORE_BASE64"
+          test -n "$APK_KEYSTORE_PASSWORD"
+          key=$(mktemp "$RUNNER_TEMP/vaultwarden.XXXXXX.p12")
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$APK_KEYSTORE_BASE64" | base64 --decode > "$key"
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+          test -x "$signer"
+          apk=app/build/outputs/apk/fdroid/release/com.x8bit.bitwarden-fdroid.apk
+          "$signer" sign --ks "$key" --ks-type PKCS12 --ks-pass env:APK_KEYSTORE_PASSWORD --key-pass env:APK_KEY_PASSWORD --out com.x8bit.bitwarden-fdroid.apk "$apk"
+          "$signer" verify --verbose --print-certs com.x8bit.bitwarden-fdroid.apk
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION_NAME: ${{ needs.prepare.outputs.version-name }}
+        run: |
+          title="Password Manager $VERSION_NAME"
+          url="https://github.com/bitwarden/android/releases/tag/$RELEASE_TAG"
+          notes="see [$url]($url)"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" com.x8bit.bitwarden-fdroid.apk --clobber
+            gh release edit "$RELEASE_TAG" --title "$title" --notes "$notes" --draft=false --prerelease=false --latest
+          else
+            gh release create "$RELEASE_TAG" com.x8bit.bitwarden-fdroid.apk --verify-tag --title "$title" --notes "$notes" --latest
+          fi
+
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        continue-on-error: true
+        with:
+          name: com.x8bit.bitwarden-fdroid.apk
+          path: com.x8bit.bitwarden-fdroid.apk
+          if-no-files-found: error
+
+  tests:
+    name: Password Manager tests
+    needs: [prepare, sdk-package]
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: patched-android-sdk
+          path: ~/.m2/repository/com/bitwarden/sdk-android.dev/
+
+      - name: Enable local SDK
+        run: printf 'localSdk=true\n' > user.properties
+
+      - name: Setup Android Build
+        id: setup
+        uses: ./.github/actions/setup-android-build
+
+      - name: Test Password Manager
+        run: ./gradlew :app:testFdroidDebugUnitTest --build-cache
+
+      - name: Test shared libraries
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: bundle exec fastlane testLibraries target:':core :network :cxf :authenticatorbridge :data :ui'
+
+      - name: Static analysis
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: ./gradlew :app:detekt :app:lintFdroidDebug :detekt-rules:test --build-cache
+
+      - name: Upload test reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: test-reports
+          path: |
+            **/build/reports/tests/
+            app/build/reports/lint-results-*.html
+            app/build/reports/detekt/
+          if-no-files-found: warn

@@ -58,13 +58,9 @@ jobs:
           echo "sdk-sha=$sdk_sha" >> "$GITHUB_OUTPUT"
 
   sdk-native:
-    name: Build SDK (${{ matrix.target }})
+    name: Build SDK (ARM64)
     needs: prepare
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android, i686-linux-android]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -90,7 +86,7 @@ jobs:
       - name: Cache Cargo registry
         uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
         with:
-          key: ${{ matrix.target }}-http
+          key: aarch64-linux-android-http
           cache-targets: false
 
       - name: Cache cross build tool
@@ -104,14 +100,14 @@ jobs:
 
       - name: Build native SDK
         env:
-          TARGET: ${{ matrix.target }}
+          TARGET: aarch64-linux-android
         run: cargo bin cross build -p bitwarden-uniffi --release --locked --target="$TARGET"
 
       - name: Upload native library
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: android-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/libbitwarden_uniffi.so
+          name: android-aarch64-linux-android
+          path: target/aarch64-linux-android/release/libbitwarden_uniffi.so
           if-no-files-found: error
 
   sdk-package:
@@ -148,11 +144,8 @@ jobs:
       - name: Assemble SDK libraries and generate bindings
         run: |
           jni=crates/bitwarden-uniffi/kotlin/sdk/src/main/jniLibs
-          mkdir -p "$jni"/{arm64-v8a,armeabi-v7a,x86_64,x86}
+          mkdir -p "$jni/arm64-v8a"
           cp native-artifacts/android-aarch64-linux-android/libbitwarden_uniffi.so "$jni/arm64-v8a/"
-          cp native-artifacts/android-armv7-linux-androideabi/libbitwarden_uniffi.so "$jni/armeabi-v7a/"
-          cp native-artifacts/android-x86_64-linux-android/libbitwarden_uniffi.so "$jni/x86_64/"
-          cp native-artifacts/android-i686-linux-android/libbitwarden_uniffi.so "$jni/x86/"
           cd crates/bitwarden-uniffi/kotlin
           rm -rf sdk/src/main/java
           ./build-schemas.sh
@@ -206,8 +199,30 @@ jobs:
           VERSION_NAME: ${{ needs.prepare.outputs.version-name }}
         run: ./.github/scripts/set-build-version.sh "$VERSION_CODE" "$VERSION_NAME"
 
+      - name: Restrict APK to ARM64
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('app/build.gradle.kts')
+          text = p.read_text()
+          old = 'create("fdroid") {'
+          if text.count(old) != 1:
+              raise SystemExit('Expected F-Droid flavor not found exactly once')
+          p.write_text(text.replace(old, old + '\n            ndk { abiFilters += "arm64-v8a" }'))
+          PY
+
       - name: Build F-Droid APK
         run: ./gradlew :app:assembleFdroidRelease --build-cache
+
+      - name: Verify APK architecture
+        run: |
+          python3 - <<'PY'
+          from zipfile import ZipFile
+          with ZipFile('app/build/outputs/apk/fdroid/release/com.x8bit.bitwarden-fdroid.apk') as apk:
+              libs = [name for name in apk.namelist() if name.startswith('lib/') and name.endswith('.so')]
+              assert {name.split('/')[1] for name in libs} == {'arm64-v8a'}, libs
+              assert 'lib/arm64-v8a/libbitwarden_uniffi.so' in libs
+          PY
 
       - name: Verify native libraries are stripped
         run: ./.github/scripts/verify-native-libs-stripped.sh app/build/outputs
